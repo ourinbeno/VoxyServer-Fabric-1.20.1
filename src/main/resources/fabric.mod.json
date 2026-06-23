@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "voxyserver",
+  "version": "${version}",
+  "name": "VoxyServer",
+  "description": "A fabric server side mod that voxelizes chunks into LODs using voxy.",
+  "authors": [
+    "PooSmacker",
+    "ported to 1.20.1"
+  ],
+  "contact": {
+    "sources": "https://github.com/PooSmacker/VoxyServer"
+  },
+  "license": "GPL-3.0",
+  "icon": "assets/voxyserver/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "main": [
+      "com.dripps.voxyserver.Voxyserver"
+    ],
+    "client": [
+      "com.dripps.voxyserver.client.VoxyserverClient"
+    ]
+  },
+  "mixins": [
+    "voxyserver.mixins.json"
+  ],
+  "depends": {
+    "minecraft": "~1.20.1",
+    "fabricloader": ">=0.17.2",
+    "fabric-api": ">=0.92.6",
+    "java": ">=17",
+    "voxy": ">=0.2.14-alpha"
+  }
+}

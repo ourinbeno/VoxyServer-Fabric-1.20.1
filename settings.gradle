@@ -1,0 +1,17 @@
+pluginManagement {
+    repositories {
+        maven {
+            name = "Aliyun Maven Central"
+            url = "https://maven.aliyun.com/repository/central"
+        }
+        maven {
+            name = "Fabric"
+            url = "https://maven.fabricmc.net/"
+        }
+        maven {
+            name = "Aliyun Gradle Plugin"
+            url = "https://maven.aliyun.com/repository/gradle-plugin"
+        }
+        gradlePluginPortal()
+    }
+}
