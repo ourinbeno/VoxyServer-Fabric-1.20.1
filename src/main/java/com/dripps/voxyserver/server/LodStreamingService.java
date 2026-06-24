@@ -32,6 +32,7 @@ public class LodStreamingService {
     private static final long INITIAL_LOAD_GRACE_TICKS = 20L;
     private static final int INITIAL_LOAD_MIN_CHUNKS_AT_DEADLINE = 3;
     private static final int MAX_DIRTY_SECTIONS_PER_DRAIN = 64;
+    private static final long MAX_SCAN_DURATION_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
 
     private final ServerLodEngine engine;
     private final int lodStreamRadius;
@@ -56,9 +57,11 @@ public class LodStreamingService {
     private final IdentityHashMap<Mapper, int[]> biomeIdCaches = new IdentityHashMap<>();
 
     private final Set<ResourceLocation> corruptedDimensions = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<ResourceLocation, Long> corruptionTimestamps = new ConcurrentHashMap<>();
+    private static final long CORRUPTION_COOLDOWN_NANOS = TimeUnit.SECONDS.toNanos(60);
     private volatile long lastStreamHeartbeat = System.nanoTime();
     private volatile ResourceLocation currentStreamDimension;
-    private static final long STREAM_WORKER_STUCK_NANOS = TimeUnit.SECONDS.toNanos(30);
+    private static final long STREAM_WORKER_STUCK_NANOS = TimeUnit.SECONDS.toNanos(120);
 
     private record SnapshotBatch(MinecraftServer server, List<PlayerSnapshot> snapshots) {}
 
@@ -213,12 +216,20 @@ public class LodStreamingService {
         List<PlayerSnapshot> snapshots = new ArrayList<>();
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             var tracker = trackers.get(player.getUUID());
-            if (tracker == null || !tracker.isReady() || !tracker.isLodEnabled()) continue;
+            if (tracker == null || !tracker.isReady() || !tracker.isLodEnabled()) {
+                Voxyserver.LOGGER.debug("streaming skip: tracker=null?{} ready={} enabled={}",
+                    tracker == null, tracker == null ? "?" : tracker.isReady(),
+                    tracker == null ? "?" : tracker.isLodEnabled());
+                continue;
+            }
 
             tracker.updatePosition(player);
             ServerLevel level = (ServerLevel) player.level();
             WorldIdentifier worldId = WorldIdentifier.of(level);
-            if (worldId == null) continue;
+            if (worldId == null) {
+                Voxyserver.LOGGER.warn("streaming: WorldIdentifier null for level {}", level.dimension().location());
+                continue;
+            }
 
             snapshots.add(new PlayerSnapshot(
                     player.getUUID(),
@@ -233,12 +244,14 @@ public class LodStreamingService {
         }
 
         if (!snapshots.isEmpty()) {
+            Voxyserver.LOGGER.info("[STREAM-TICK] snapshot batch: {} player(s), tick={}", snapshots.size(), currentTick);
             pendingSnapshotBatch.set(new SnapshotBatch(server, List.copyOf(snapshots)));
             scheduleStreamWorker();
         }
     }
 
     private void processSnapshots(MinecraftServer server, List<PlayerSnapshot> snapshots) {
+        Voxyserver.LOGGER.info("[STREAM-WORKER] processing {} snapshot(s)", snapshots.size());
         for (PlayerSnapshot snap : snapshots) {
             lastStreamHeartbeat = System.nanoTime();
             drainQueuedDirtySections(server, MAX_DIRTY_SECTIONS_PER_DRAIN / 2);
@@ -283,10 +296,22 @@ public class LodStreamingService {
     }
 
     private void streamForSnapshot(MinecraftServer server, PlayerSnapshot snap, PlayerLodTracker tracker) {
-        if (corruptedDimensions.contains(snap.dimension)) return;
+        if (corruptedDimensions.contains(snap.dimension)) {
+            Long corruptedAt = corruptionTimestamps.get(snap.dimension);
+            if (corruptedAt != null && System.nanoTime() - corruptedAt < CORRUPTION_COOLDOWN_NANOS) {
+                return;
+            }
+            // Cooldown expired — allow retry
+            corruptedDimensions.remove(snap.dimension);
+            corruptionTimestamps.remove(snap.dimension);
+            Voxyserver.LOGGER.info("[STREAM] corruption cooldown expired for {}, retrying streaming", snap.dimension);
+        }
         currentStreamDimension = snap.dimension;
         WorldEngine world = engine.getOrCreate(snap.worldId, snap.dimension);
-        if (world == null) return;
+        if (world == null) {
+            Voxyserver.LOGGER.warn("[STREAM] WorldEngine null for {}", snap.dimension);
+            return;
+        }
 
         int playerWorldSecX = snap.chunkX >> 1;
         int playerWorldSecZ = snap.chunkZ >> 1;
@@ -298,30 +323,57 @@ public class LodStreamingService {
         long scanTick = currentTick;
         int dimOrd = dimOrdinals.getOrdinal(snap.dimension);
 
+        Voxyserver.LOGGER.info("[STREAM] player {}: pos=({},{}) radius={} maxSections={} radiusSections={} minY={} maxY={}",
+            snap.uuid, playerWorldSecX, playerWorldSecZ, effectiveRadius, effectiveMaxSections,
+            radiusSections, snap.minY, snap.maxY);
+
         if (!tracker.prepareScan(playerWorldSecX, playerWorldSecZ,
                 radiusSections, snap.minY, snap.maxY, scanTick, IDLE_SCAN_RESTART_TICKS)) {
+            Voxyserver.LOGGER.info("[STREAM] prepareScan returned false (scan exhausted or empty Y range)");
             return;
         }
 
         int sentThisTick = 0;
         List<VoxyServerNetworking.LodSectionData> batch = new ArrayList<>(sectionsPerPacket);
+        int loopTotal = 0;
+        int skipDirty = 0;
+        int skipSent = 0;
+        int skipNull = 0;
+        int timeBudgetExceeded = 0;
+        long scanStartNanos = System.nanoTime();
 
         for (int i = 0; i < effectiveMaxSections; i++) {
+            // Prevent streaming thread from blocking too long on disk I/O
+            if (System.nanoTime() - scanStartNanos > MAX_SCAN_DURATION_NANOS) {
+                timeBudgetExceeded = 1;
+                break;
+            }
+
             long sectionKey = tracker.nextSectionKeyToScan(scanTick, IDLE_SCAN_RESTART_TICKS);
             if (sectionKey == PlayerLodTracker.NO_SECTION_KEY) break;
+            loopTotal++;
 
-            if (isSectionPendingDirty(dimOrd, sectionKey)) continue;
+            if (isSectionPendingDirty(dimOrd, sectionKey)) {
+                skipDirty++;
+                continue;
+            }
 
-            WorldSection section = world.acquireIfExists(sectionKey);
-            if (section == null) continue;
+            WorldSection section = world.acquire(sectionKey);
+            if (section == null) {
+                skipNull++;
+                if (skipNull <= 3) Voxyserver.LOGGER.warn("[STREAM] acquire({}) returned null (cache+storage miss)", sectionKey);
+                continue;
+            }
 
             int version = getSectionVersion(dimOrd, sectionKey);
             if (tracker.hasSent(sectionKey, version)) {
                 section.release();
+                skipSent++;
                 continue;
             }
 
             boolean sectionCorrupted = false;
+            Voxyserver.LOGGER.debug("[STREAM] section key={} version={} found in storage, serializing...", sectionKey, version);
             try {
                 var sectionData = serializeSectionData(section, snap.dimension, mapper, snap.biomeRegistry);
                 if (sectionData != null) {
@@ -344,6 +396,12 @@ public class LodStreamingService {
                 batch.clear();
             }
         }
+
+        Voxyserver.LOGGER.info("[STREAM] scanned {} sections: {} found, {} null, {} dirty, {} already-sent, {} serialized, timeBudgetExceeded={}",
+            loopTotal, sentThisTick, skipNull, skipDirty, skipSent, batch.size(), timeBudgetExceeded);
+
+        Voxyserver.LOGGER.info("[STREAM] player {} streaming: scanned={} sent=null:{} dirty:{} sent:{} batch:{}",
+                snap.uuid, loopTotal, skipNull, skipDirty, skipSent, batch.size());
 
         if (!batch.isEmpty()) {
             byte[] preSerialized = VoxyServerNetworking.preSerializeBulk(snap.dimension, batch);
@@ -472,7 +530,7 @@ public class LodStreamingService {
 
     private void pushDirtySection(MinecraftServer server, ServerLevel level,
                                    ResourceLocation dimension, long sectionKey, int version) {
-        if (corruptedDimensions.contains(dimension)) return;
+        if (isCorrupted(dimension)) return;
         currentStreamDimension = dimension;
         WorldIdentifier worldId = WorldIdentifier.of(level);
         if (worldId == null) return;
@@ -667,15 +725,27 @@ public class LodStreamingService {
 
     private void handleVoxyCorruption(ResourceLocation dimension, String context, Exception e) {
         if (!corruptedDimensions.add(dimension)) return;
+        corruptionTimestamps.put(dimension, System.nanoTime());
         if (e != null) {
             Voxyserver.LOGGER.error(
-                    "[VoxyServer] Voxy state corruption ({}) for dimension '{}'",
+                    "[VoxyServer] Voxy state corruption ({}) for dimension '{}' — will retry in 60s",
                     context, dimension, e);
         } else {
             Voxyserver.LOGGER.error(
-                    "[VoxyServer] Voxy state corruption ({}) for dimension '{}'",
+                    "[VoxyServer] Voxy state corruption ({}) for dimension '{}' — will retry in 60s",
                     context, dimension);
         }
+    }
+
+    private boolean isCorrupted(ResourceLocation dimension) {
+        if (!corruptedDimensions.contains(dimension)) return false;
+        Long corruptedAt = corruptionTimestamps.get(dimension);
+        if (corruptedAt != null && System.nanoTime() - corruptedAt < CORRUPTION_COOLDOWN_NANOS) {
+            return true;
+        }
+        corruptedDimensions.remove(dimension);
+        corruptionTimestamps.remove(dimension);
+        return false;
     }
 
     private int drainQueuedDirtySections(MinecraftServer server, int maxSections) {

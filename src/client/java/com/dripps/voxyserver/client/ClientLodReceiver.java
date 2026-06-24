@@ -28,11 +28,16 @@ public class ClientLodReceiver {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             ClientLodSettings.prepareForCurrentConnection();
             FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-            ClientPlayNetworking.send(VoxyServerChannels.LOD_READY, buf);
+            try {
+                ClientPlayNetworking.send(VoxyServerChannels.LOD_READY, buf);
+            } finally {
+                buf.release();
+            }
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
             ClientLodSettings.reset();
+            biomeByIdCache = null; // Clear stale biome cache
         });
 
         // Receive server settings (caps)
@@ -55,7 +60,17 @@ public class ClientLodReceiver {
         // Receive clear-cache command
         ClientPlayNetworking.registerGlobalReceiver(VoxyServerChannels.LOD_CLEAR,
             (client, handler, buf, responseSender) -> {
-                // dimension change clear is handled by voxy itself
+                boolean hasDimension = buf.readBoolean();
+                ResourceLocation clearDim = hasDimension ? buf.readResourceLocation() : null;
+                client.execute(() -> {
+                    // Clear stale biome cache to force fresh mapping lookups
+                    biomeByIdCache = null;
+                    if (hasDimension) {
+                        VoxyserverClient.LOGGER.info("LOD clear requested for dimension {}", clearDim);
+                    } else {
+                        VoxyserverClient.LOGGER.info("LOD clear requested for all dimensions");
+                    }
+                });
             });
     }
 
