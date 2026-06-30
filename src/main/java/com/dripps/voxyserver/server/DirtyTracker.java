@@ -1,5 +1,6 @@
 package com.dripps.voxyserver.server;
 
+import com.dripps.voxyserver.Voxyserver;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
@@ -81,11 +82,6 @@ public class DirtyTracker {
     }
 
     private static ServerLevel findLevel(MinecraftServer server, ResourceLocation dimension) {
-        for (ServerLevel level : server.getAllLevels()) {
-            if (level.dimension().location().equals(dimension)) {
-                return level;
-            }
-        }
-        return null;
+        return Voxyserver.findLevel(server, dimension);
     }
 }

@@ -20,6 +20,9 @@
     ],
     "client": [
       "com.dripps.voxyserver.client.VoxyserverClient"
+    ],
+    "modmenu": [
+      "com.dripps.voxyserver.client.ModMenuIntegration"
     ]
   },
   "mixins": [
@@ -31,5 +34,9 @@
     "fabric-api": ">=0.92.6",
     "java": ">=17",
     "voxy": ">=0.2.14-alpha"
+  },
+  "suggests": {
+    "modmenu": "*",
+    "cloth-config2": "*"
   }
 }

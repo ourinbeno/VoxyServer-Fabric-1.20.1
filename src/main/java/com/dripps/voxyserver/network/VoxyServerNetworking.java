@@ -48,25 +48,17 @@ public class VoxyServerNetworking {
     /** Send the server's capability caps to the client */
     public static void sendServerSettings(ServerPlayer player, VoxyServerConfig config) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            buf.writeVarInt(config.lodStreamRadius);       // maxLodStreamRadius
-            buf.writeVarInt(config.maxSectionsPerTickPerPlayer); // maxSectionsPerTick
-            ServerPlayNetworking.send(player, VoxyServerChannels.LOD_SERVER_SETTINGS, buf);
-        } finally {
-            buf.release();
-        }
+        buf.writeVarInt(config.lodStreamRadius);
+        buf.writeVarInt(config.maxSectionsPerTickPerPlayer);
+        ServerPlayNetworking.send(player, VoxyServerChannels.LOD_SERVER_SETTINGS, buf);
     }
 
     /** Send pre-serialized LOD bulk data (encoded on streaming thread) */
     public static void sendPreSerialized(ServerPlayer player, byte[] data) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            buf.writeVarInt(data.length);
-            buf.writeBytes(data);
-            ServerPlayNetworking.send(player, VoxyServerChannels.LOD_PRESERIALIZED, buf);
-        } finally {
-            buf.release();
-        }
+        buf.writeVarInt(data.length);
+        buf.writeBytes(data);
+        ServerPlayNetworking.send(player, VoxyServerChannels.LOD_PRESERIALIZED, buf);
     }
 
     /** Send LOD section data directly (for single sections) */
@@ -78,35 +70,23 @@ public class VoxyServerNetworking {
                                        byte[] lutLight,
                                        short[] indexArray) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            writeLodSectionPayload(buf, dimension, sectionKey, lutBlockStateIds, lutBiomeIds, lutLight, indexArray);
-            ServerPlayNetworking.send(player, VoxyServerChannels.LOD_SECTION, buf);
-        } finally {
-            buf.release();
-        }
+        writeLodSectionPayload(buf, dimension, sectionKey, lutBlockStateIds, lutBiomeIds, lutLight, indexArray);
+        ServerPlayNetworking.send(player, VoxyServerChannels.LOD_SECTION, buf);
     }
 
     /** Send clear-cache command to client */
     public static void sendClearAll(ServerPlayer player) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            buf.writeBoolean(false); // no dimension = clear all
-            ServerPlayNetworking.send(player, VoxyServerChannels.LOD_CLEAR, buf);
-        } finally {
-            buf.release();
-        }
+        buf.writeBoolean(false);
+        ServerPlayNetworking.send(player, VoxyServerChannels.LOD_CLEAR, buf);
     }
 
     /** Send clear-cache for one dimension */
     public static void sendClearDimension(ServerPlayer player, ResourceLocation dimension) {
         FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-        try {
-            buf.writeBoolean(true);
-            buf.writeResourceLocation(dimension);
-            ServerPlayNetworking.send(player, VoxyServerChannels.LOD_CLEAR, buf);
-        } finally {
-            buf.release();
-        }
+        buf.writeBoolean(true);
+        buf.writeResourceLocation(dimension);
+        ServerPlayNetworking.send(player, VoxyServerChannels.LOD_CLEAR, buf);
     }
 
     // ===== Serialization helpers (wire format identical to original) =====
@@ -164,7 +144,6 @@ public class VoxyServerNetworking {
         }
         byte[] data = new byte[buf.readableBytes()];
         buf.readBytes(data);
-        buf.release();
         return data;
     }
 

@@ -60,6 +60,12 @@ dependencies {
 
     // Voxy - local jar built from m3t4f1v3/voxy mc_1201 branch
     modImplementation files("libs/voxy-1.20.1.jar")
+
+    // ModMenu + Cloth Config (optional at runtime for config screen)
+    modApi "com.terraformersmc:modmenu:${project.modmenu_version}"
+    modApi("me.shedaniel.cloth:cloth-config-fabric:${project.cloth_config_version}") {
+        exclude(group: "net.fabricmc.fabric-api")
+    }
 }
 
 processResources {

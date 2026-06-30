@@ -28,11 +28,7 @@ public class ClientLodReceiver {
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             ClientLodSettings.prepareForCurrentConnection();
             FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.buffer());
-            try {
-                ClientPlayNetworking.send(VoxyServerChannels.LOD_READY, buf);
-            } finally {
-                buf.release();
-            }
+            ClientPlayNetworking.send(VoxyServerChannels.LOD_READY, buf);
         });
 
         ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
