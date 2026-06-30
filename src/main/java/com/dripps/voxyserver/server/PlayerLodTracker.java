@@ -50,6 +50,30 @@ public class PlayerLodTracker {
         resetScanStateLocked();
     }
 
+    /** Reset scan cursor to force rescan, but keep sent tracking */
+    public synchronized void resetScanGeometry() {
+        scanGeometryInitialized = false;
+        scanExhausted = false;
+        nextFullRescanTick = 0L;
+        resetScanCursorLocked();
+    }
+
+    /** Clear sent tracking without resetting scan cursor — allows scan to continue forward */
+    public synchronized void clearSentTracking() {
+        sentSectionVersions.clear();
+        scanExhausted = false;
+    }
+
+    /** Skip the rescan timer — scan continues from current cursor position */
+    public synchronized void skipRescanTimer() {
+        nextFullRescanTick = Long.MAX_VALUE;
+    }
+
+    /** Restore normal rescan timer behavior */
+    public synchronized void restoreRescanTimer(long currentTick, long interval) {
+        nextFullRescanTick = currentTick + interval;
+    }
+
     public synchronized void invalidate(long sectionKey) {
         sentSectionVersions.remove(sectionKey);
     }

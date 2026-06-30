@@ -212,11 +212,18 @@ public class WorldImportCoordinator {
             this.activeImport = active;
         }
 
-        request.server.execute(() ->
-                sendSuccess(request.source, "starting import for " + request.dimensionId));
+        request.server.execute(() -> {
+            sendSuccess(request.source, "starting import for " + request.dimensionId);
+            this.streamingService.startImportStreaming();
+        });
+
+        this.streamingService.setImportActive(true);
 
         importer.runImport(
                 (finished, outOf) -> {
+                    // Stop processing if import was cancelled
+                    if (active.cancelled) return;
+
                     active.processedChunks.set(finished);
                     active.estimatedChunks.set(outOf);
 
@@ -225,6 +232,17 @@ public class WorldImportCoordinator {
                     }
 
                     long now = System.currentTimeMillis();
+
+                    // Periodic: clear sent tracking so scan picks up newly imported sections
+                    if (now - active.lastRescanMs >= 1000L) {
+                        active.lastRescanMs = now;
+                        request.server.execute(() -> {
+                            if (active.cancelled) return;
+                            this.engine.invalidatePresenceIndex(request.level);
+                            this.streamingService.clearSentTrackingForAll();
+                        });
+                    }
+
                     long elapsed = now - active.lastUpdateMs;
                     if (elapsed < 1000L) return;
                     int delta = finished - active.lastSnapshotChunks;
@@ -242,12 +260,14 @@ public class WorldImportCoordinator {
                     String cpsStr = String.format("%.1f", cps);
                     String etaStr = etaMs >= 0 ? " ETA " + formatDuration(etaMs) : "";
 
-                    request.server.execute(() -> {
-                        String msg = "importing " + active.dimensionId + " "
-                                + finished + "/" + total + " chunks at "
-                                + cpsStr + " c/s" + etaStr;
-                        sendSuccess(request.source, msg);
-                    });
+                    if (Voxyserver.getConfig().importProgressToChat) {
+                        request.server.execute(() -> {
+                            String msg = "importing " + active.dimensionId + " "
+                                    + finished + "/" + total + " chunks at "
+                                    + cpsStr + " c/s" + etaStr;
+                            sendSuccess(request.source, msg);
+                        });
+                    }
                 },
                 total -> request.server.execute(() ->
                         this.onImportFinished(runId, active, request, true, total))
@@ -256,6 +276,8 @@ public class WorldImportCoordinator {
 
     private void onImportFinished(long runId, ActiveImport active, ImportRequest request,
                                    boolean completed, int totalChunks) {
+        this.streamingService.setImportActive(false);
+        this.streamingService.stopImportStreaming();
         boolean cancelled = active != null && active.cancelled;
 
         synchronized (this.lock) {
@@ -270,6 +292,13 @@ public class WorldImportCoordinator {
             String msg = "finished import for " + request.dimensionId
                     + " with " + totalChunks + " chunks";
             sendSuccess(request.source, msg);
+            // Log diagnostic if import completed with significantly fewer chunks than estimated
+            int estimated = active != null ? active.estimatedChunks.get() : 0;
+            if (estimated > 0 && totalChunks < estimated * 0.8) {
+                double pct = (totalChunks * 100.0 / estimated);
+                Voxyserver.LOGGER.warn("[IMPORT] premature completion: {} chunks imported vs {} estimated ({}%)",
+                        totalChunks, estimated, String.format("%.0f", pct));
+            }
             this.startNext(runId);
             return;
         }
@@ -334,12 +363,14 @@ public class WorldImportCoordinator {
         private volatile int lastSnapshotChunks;
         private volatile double cps;
         private volatile boolean cancelled;
+        private volatile long lastRescanMs;
 
         private ActiveImport(ImportRequest request, WorldImporter importer) {
             this.importer = importer;
             this.dimensionId = request.dimensionId;
             this.startedAtMs = System.currentTimeMillis();
             this.lastUpdateMs = this.startedAtMs;
+            this.lastRescanMs = this.startedAtMs;
         }
     }
 }

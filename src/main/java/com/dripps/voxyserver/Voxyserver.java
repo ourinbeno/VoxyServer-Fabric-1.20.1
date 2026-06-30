@@ -14,6 +14,9 @@ import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,6 +24,14 @@ import org.slf4j.LoggerFactory;
 public class Voxyserver implements ModInitializer {
     public static final String MOD_ID = "voxyserver";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+
+    /** Find a ServerLevel by its dimension ResourceLocation */
+    public static ServerLevel findLevel(MinecraftServer server, ResourceLocation dimension) {
+        for (ServerLevel level : server.getAllLevels()) {
+            if (level.dimension().location().equals(dimension)) return level;
+        }
+        return null;
+    }
 
     private static VoxyServerConfig config;
     private ServerLodEngine lodEngine;

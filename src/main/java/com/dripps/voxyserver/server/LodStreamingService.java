@@ -20,10 +20,13 @@ import net.minecraft.world.level.biome.Biome;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -32,7 +35,6 @@ public class LodStreamingService {
     private static final long INITIAL_LOAD_GRACE_TICKS = 20L;
     private static final int INITIAL_LOAD_MIN_CHUNKS_AT_DEADLINE = 3;
     private static final int MAX_DIRTY_SECTIONS_PER_DRAIN = 64;
-    private static final long MAX_SCAN_DURATION_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
 
     private final ServerLodEngine engine;
     private final int lodStreamRadius;
@@ -50,6 +52,13 @@ public class LodStreamingService {
     private final AtomicReference<SnapshotBatch> pendingSnapshotBatch = new AtomicReference<>();
     private final AtomicBoolean streamWorkerScheduled = new AtomicBoolean();
     private volatile ExecutorService streamExecutor = createStreamExecutor();
+    private final ExecutorService sectionLoaderPool = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "VoxyServer Section Loader");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY + 1);
+        return t;
+    });
+    private static final long ACQUIRE_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(1);
     private volatile MinecraftServer server;
     private int tickCounter = 0;
     private volatile long currentTick = 0L;
@@ -191,8 +200,10 @@ public class LodStreamingService {
 
     public void shutdown() {
         streamExecutor.shutdownNow();
+        sectionLoaderPool.shutdownNow();
         try {
             streamExecutor.awaitTermination(5, TimeUnit.SECONDS);
+            sectionLoaderPool.awaitTermination(5, TimeUnit.SECONDS);
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
@@ -295,6 +306,53 @@ public class LodStreamingService {
         }
     }
 
+    /** Force all players in the given level to rescan their LOD sections */
+    public void forceRescanForDimension(ServerLevel level) {
+        for (var entry : trackers.entrySet()) {
+            PlayerLodTracker tracker = entry.getValue();
+            if (tracker != null && tracker.isReady()) {
+                tracker.resetScanGeometry();
+            }
+        }
+    }
+
+    /**
+     * Start import streaming mode:
+     * - Clear sent tracking so the scan can re-process sections
+     * - Skip rescan timer so scan continues forward (doesn't restart from center)
+     */
+    public void startImportStreaming() {
+        for (var entry : trackers.entrySet()) {
+            PlayerLodTracker tracker = entry.getValue();
+            if (tracker != null && tracker.isReady()) {
+                tracker.clearSentTracking();
+                tracker.skipRescanTimer();
+            }
+        }
+    }
+
+    /**
+     * Stop import streaming mode: restore normal rescan timer
+     */
+    public void stopImportStreaming() {
+        for (var entry : trackers.entrySet()) {
+            PlayerLodTracker tracker = entry.getValue();
+            if (tracker != null && tracker.isReady()) {
+                tracker.restoreRescanTimer(currentTick, IDLE_SCAN_RESTART_TICKS);
+            }
+        }
+    }
+
+    /** Clear sent tracking for all players (allows re-processing sections) */
+    public void clearSentTrackingForAll() {
+        for (var entry : trackers.entrySet()) {
+            PlayerLodTracker tracker = entry.getValue();
+            if (tracker != null && tracker.isReady()) {
+                tracker.clearSentTracking();
+            }
+        }
+    }
+
     private void streamForSnapshot(MinecraftServer server, PlayerSnapshot snap, PlayerLodTracker tracker) {
         if (corruptedDimensions.contains(snap.dimension)) {
             Long corruptedAt = corruptionTimestamps.get(snap.dimension);
@@ -339,29 +397,22 @@ public class LodStreamingService {
         int skipDirty = 0;
         int skipSent = 0;
         int skipNull = 0;
-        int timeBudgetExceeded = 0;
-        long scanStartNanos = System.nanoTime();
 
         for (int i = 0; i < effectiveMaxSections; i++) {
-            // Prevent streaming thread from blocking too long on disk I/O
-            if (System.nanoTime() - scanStartNanos > MAX_SCAN_DURATION_NANOS) {
-                timeBudgetExceeded = 1;
-                break;
-            }
-
             long sectionKey = tracker.nextSectionKeyToScan(scanTick, IDLE_SCAN_RESTART_TICKS);
             if (sectionKey == PlayerLodTracker.NO_SECTION_KEY) break;
             loopTotal++;
 
-            if (isSectionPendingDirty(dimOrd, sectionKey)) {
+            // During import, don't skip sections that aren't in pendingDirtySections —
+            // the import bypass allows newly written sections to be picked up by the scan
+            if (!importActive.get() && isSectionPendingDirty(dimOrd, sectionKey)) {
                 skipDirty++;
                 continue;
             }
 
-            WorldSection section = world.acquire(sectionKey);
+            WorldSection section = acquireWithTimeout(world, sectionKey);
             if (section == null) {
                 skipNull++;
-                if (skipNull <= 3) Voxyserver.LOGGER.warn("[STREAM] acquire({}) returned null (cache+storage miss)", sectionKey);
                 continue;
             }
 
@@ -397,8 +448,8 @@ public class LodStreamingService {
             }
         }
 
-        Voxyserver.LOGGER.info("[STREAM] scanned {} sections: {} found, {} null, {} dirty, {} already-sent, {} serialized, timeBudgetExceeded={}",
-            loopTotal, sentThisTick, skipNull, skipDirty, skipSent, batch.size(), timeBudgetExceeded);
+        Voxyserver.LOGGER.info("[STREAM] scanned {} sections: {} found, {} null, {} dirty, {} already-sent, {} serialized",
+            loopTotal, sentThisTick, skipNull, skipDirty, skipSent, batch.size());
 
         Voxyserver.LOGGER.info("[STREAM] player {} streaming: scanned={} sent=null:{} dirty:{} sent:{} batch:{}",
                 snap.uuid, loopTotal, skipNull, skipDirty, skipSent, batch.size());
@@ -489,17 +540,36 @@ public class LodStreamingService {
         return vanillaId;
     }
 
+    private final AtomicBoolean importActive = new AtomicBoolean(false);
+
+    /** Mark that imports are active — dirty sections should be streamed regardless of pendingDirtySections */
+    public void setImportActive(boolean active) {
+        this.importActive.set(active);
+    }
+
+    public boolean isImportActive() {
+        return this.importActive.get();
+    }
+
     private void onWorldSectionDirty(ResourceLocation dimension, long sectionKey) {
         if (WorldEngine.getLevel(sectionKey) != 0) return;
 
         long compositeKey = composeSectionKey(dimOrdinals.getOrdinal(dimension), sectionKey);
-        if (!pendingDirtySections.containsKey(compositeKey)) return;
+
+        // During import, accept all dirty sections (not just those in pendingDirtySections)
+        boolean isImportBypass = importActive.get();
+        if (!isImportBypass && !pendingDirtySections.containsKey(compositeKey)) return;
 
         MinecraftServer currentServer = this.server;
         if (currentServer == null) return;
 
         Long initialLoadDeadline = initialLoadSections.get(compositeKey);
         if (initialLoadDeadline != null && !isInitialLoadReady(compositeKey, initialLoadDeadline)) return;
+
+        // During import, register in pendingDirtySections so processDirtySection can pick it up
+        if (isImportBypass) {
+            pendingDirtySections.putIfAbsent(compositeKey, currentTick);
+        }
 
         try {
             queuedDirtySections.add(compositeKey);
@@ -511,7 +581,13 @@ public class LodStreamingService {
     private void processDirtySection(MinecraftServer server, long compositeKey) {
         if (shouldDeferInitialLoad(compositeKey)) return;
 
-        if (pendingDirtySections.remove(compositeKey) == null) return;
+        boolean isImport = importActive.get();
+        // During import, sections may be in pendingDirtySections with a short-lived entry;
+        // outside import, the section MUST be in pendingDirtySections to proceed
+        if (!isImport && pendingDirtySections.remove(compositeKey) == null) return;
+        if (isImport) {
+            pendingDirtySections.remove(compositeKey); // best-effort cleanup
+        }
         initialLoadSections.remove(compositeKey);
 
         ResourceLocation dimension = dimOrdinals.getDimension(extractSectionDimOrdinal(compositeKey));
@@ -539,7 +615,7 @@ public class LodStreamingService {
         if (world == null) return;
 
         Mapper mapper = world.getMapper();
-        WorldSection section = world.acquireIfExists(sectionKey);
+        WorldSection section = acquireWithTimeout(world, sectionKey);
         if (section == null) return;
 
         Registry<Biome> biomeRegistry = level.registryAccess().registryOrThrow(Registries.BIOME);
@@ -617,10 +693,7 @@ public class LodStreamingService {
     }
 
     private static ServerLevel findLevel(MinecraftServer server, ResourceLocation dimension) {
-        for (ServerLevel level : server.getAllLevels()) {
-            if (level.dimension().location().equals(dimension)) return level;
-        }
-        return null;
+        return Voxyserver.findLevel(server, dimension);
     }
 
     private void flushReadyInitialLoadSections() {
@@ -694,6 +767,21 @@ public class LodStreamingService {
         });
     }
 
+    /** Acquire a section with a timeout to prevent blocking the streaming thread indefinitely */
+    private WorldSection acquireWithTimeout(WorldEngine world, long sectionKey) {
+        try {
+            WorldSection section = sectionLoaderPool.submit(() -> world.acquire(sectionKey))
+                    .get(1, TimeUnit.SECONDS);
+            return section;
+        } catch (TimeoutException e) {
+            Voxyserver.LOGGER.warn("[STREAM] acquireWithTimeout TIMEOUT for section {}", sectionKey);
+            return null;
+        } catch (Exception e) {
+            Voxyserver.LOGGER.warn("[STREAM] acquireWithTimeout EXCEPTION for section {}: {}", sectionKey, e.getMessage());
+            return null;
+        }
+    }
+
     private void checkStreamWorkerHealth() {
         if (!streamWorkerScheduled.get()) {
             lastStreamHeartbeat = System.nanoTime();
@@ -751,14 +839,15 @@ public class LodStreamingService {
     private int drainQueuedDirtySections(MinecraftServer server, int maxSections) {
         if (server == null || queuedDirtySections.isEmpty()) return 0;
 
+        // Snapshot current entries to avoid missing concurrent additions
+        // (ConcurrentHashMap iterator is weakly consistent and may skip new inserts)
+        Long[] snapshot = queuedDirtySections.toArray(new Long[0]);
         int drained = 0;
-        while (!queuedDirtySections.isEmpty() && drained < maxSections) {
-            Iterator<Long> iterator = queuedDirtySections.iterator();
-            if (!iterator.hasNext()) return drained;
-
-            Long compositeKey = iterator.next();
+        int idx = 0;
+        while (idx < snapshot.length && drained < maxSections) {
+            Long compositeKey = snapshot[idx++];
+            if (compositeKey == null) continue;
             if (!queuedDirtySections.remove(compositeKey)) continue;
-
             processDirtySection(server, compositeKey);
             drained++;
         }

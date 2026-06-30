@@ -147,11 +147,6 @@ public class ChunkVoxelizer {
     }
 
     private static ServerLevel findLevel(MinecraftServer server, ResourceLocation dimension) {
-        for (ServerLevel level : server.getAllLevels()) {
-            if (level.dimension().location().equals(dimension)) {
-                return level;
-            }
-        }
-        return null;
+        return Voxyserver.findLevel(server, dimension);
     }
 }
